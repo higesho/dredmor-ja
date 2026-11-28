@@ -297,46 +297,81 @@ static int __cdecl hook_XML_Parse(void *parser, const char *s, int len, int isFi
 #define PHYSFS_MOUNT 0x560870
 typedef int (__cdecl *mount_t)(const char *, const char *, int);
 static mount_t real_mount;
-static char g_zip_u8[MAX_PATH * 3];
+/* [0] 本編、[1..3] expansion, expansion2, expansion3（ゲームのフォルダにその拡張があるときだけ） */
+static char g_zip_u8[4][MAX_PATH * 3];
+static WCHAR g_zip_w[4][MAX_PATH];
 static int g_zip_done;
 
 static int __cdecl hook_mount(const char *dir, const char *mp, int append)
 {
-    int r = real_mount(dir, mp, append);
-    if (!g_zip_done && g_zip_u8[0]) {
+    int r = real_mount(dir, mp, append), i;
+    if (!g_zip_done) {
         g_zip_done = 1;
-        int m = real_mount(g_zip_u8, NULL, 0);   /* dbg() は配布版では引数ごと消えるので、呼び出しは外に出す */
-        dbg("mount jp zip: %d", m); (void)m;
+        for (i = 0; i < 4; i++) {
+            if (!g_zip_u8[i][0]) continue;
+            int m = real_mount(g_zip_u8[i], NULL, 0);   /* dbg() は配布版では引数ごと消えるので、呼び出しは外に出す */
+            dbg("mount jp zip %d: %d", i, m); (void)m;
+        }
     }
     return r;
 }
 
 /* リソースの zip を %TEMP%\DredmorJP に書き出す（同じ大きさのものがあれば書かない） */
-static void prepare_zip(const void *z, DWORD zl)
+static void prepare_zip(int slot, const WCHAR *dirw, const void *z, DWORD zl)
 {
-    WCHAR dirw[MAX_PATH], pw[MAX_PATH];
+    static const WCHAR *const pre[4] = { L"images", L"exp1", L"exp2", L"exp3" };
+    WCHAR *pw = g_zip_w[slot];
     HANDLE h; DWORD wr;
     WIN32_FILE_ATTRIBUTE_DATA fa;
-    DWORD n = GetTempPathW(MAX_PATH - 64, dirw);
+    wsprintfW(pw, L"%s\\%s_%08x.zip", dirw, pre[slot], (unsigned)zl);
+    if (!(GetFileAttributesExW(pw, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == zl)) {
+        h = CreateFileW(pw, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) { pw[0] = 0; return; }
+        if (!WriteFile(h, z, zl, &wr, NULL) || wr != zl) { CloseHandle(h); DeleteFileW(pw); pw[0] = 0; return; }
+        CloseHandle(h);
+    }
+    WideCharToMultiByte(CP_UTF8, 0, pw, -1, g_zip_u8[slot], sizeof g_zip_u8[slot], NULL, NULL);
+}
+
+static const void *get_res(int id, DWORD *len);
+
+/* 本編の zip と、ゲームのフォルダにある拡張の zip を用意する。
+ * 拡張の画像（expansionN/ の下）を DLC のない環境で mount すると、ゲームが拡張ありと思って
+ * 拡張のデータを読みに行くので、拡張のフォルダがあるときだけ使う */
+static void prepare_zips(void)
+{
+    static const WCHAR *const exp[4] = { NULL, L"expansion", L"expansion2", L"expansion3" };
+    WCHAR dirw[MAX_PATH], game[MAX_PATH], path[MAX_PATH], *p;
+    DWORD n = GetTempPathW(MAX_PATH - 64, dirw), a;
+    int i;
     if (!n) return;
     lstrcatW(dirw, L"DredmorJP");
     CreateDirectoryW(dirw, NULL);
-    wsprintfW(pw, L"%s\\images_%08x.zip", dirw, (unsigned)zl);
-    if (!(GetFileAttributesExW(pw, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == zl)) {
-        h = CreateFileW(pw, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-        if (h == INVALID_HANDLE_VALUE) return;
-        if (!WriteFile(h, z, zl, &wr, NULL) || wr != zl) { CloseHandle(h); DeleteFileW(pw); return; }
-        CloseHandle(h);
+    n = GetModuleFileNameW(NULL, game, MAX_PATH - 16);
+    if (!n || n >= MAX_PATH - 16) return;
+    p = game + n;
+    while (p > game && p[-1] != L'\\' && p[-1] != L'/') p--;
+    *p = 0;
+    for (i = 0; i < 4; i++) {
+        DWORD zl; const void *z = get_res(103 + i, &zl);
+        if (!z || zl <= 22) continue;   /* 22 バイトは中身のない zip */
+        if (exp[i]) {
+            wsprintfW(path, L"%s%s", game, exp[i]);
+            a = GetFileAttributesW(path);
+            dbg("dlc %d: %s", i, a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? "yes" : "no");
+            if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        }
+        prepare_zip(i, dirw, z, zl);
     }
-    WideCharToMultiByte(CP_UTF8, 0, pw, -1, g_zip_u8, sizeof g_zip_u8, NULL, NULL);
-    {   /* 前の版の zip は消す（使っていれば消えないだけ） */
+    {   /* 前の版の zip と、使わない拡張の zip は消す（使っていれば消えないだけ） */
         WCHAR pat[MAX_PATH], old[MAX_PATH]; WIN32_FIND_DATAW fd; HANDLE fh;
-        wsprintfW(pat, L"%s\\images_*.zip", dirw);
+        wsprintfW(pat, L"%s\\*.zip", dirw);
         fh = FindFirstFileW(pat, &fd);
         if (fh != INVALID_HANDLE_VALUE) {
             do {
                 wsprintfW(old, L"%s\\%s", dirw, fd.cFileName);
-                if (lstrcmpiW(old, pw)) DeleteFileW(old);
+                for (i = 0; i < 4; i++) if (!lstrcmpiW(old, g_zip_w[i])) break;
+                if (i == 4) DeleteFileW(old);
             } while (FindNextFileW(fh, &fd));
             FindClose(fh);
         }
@@ -388,8 +423,7 @@ static void ddjp_init(void)
         }
     }
     {
-        DWORD zl; const void *z = get_res(103, &zl);
-        if (z && zl) prepare_zip(z, zl);
+        prepare_zips();
         if (*(const uint8_t *)PHYSFS_MOUNT == 0x53) install_jmp(PHYSFS_MOUNT, (void *)hook_mount, 6, (void **)&real_mount);
     }
     for (i = 0; i < 4; i++) install_jmp(g_wrap_addr[i], g_wrap_stub[i], 7, &g_wrap_tramp[i]);

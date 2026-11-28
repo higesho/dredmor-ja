@@ -232,6 +232,8 @@ def expand(spec):
 def main():
     want = sys.argv[1:]
     todo = expand(images_spec.SPEC)
+    if want == ['--pack']:   # 作り直さずに zip だけ作る
+        return pack(todo)
     done = []
     for rel, items in todo:
         if want and not any(w in rel for w in want): continue
@@ -244,18 +246,29 @@ def main():
     if want:
         preview(done)
     else:
-        z = os.path.join(ROOT, 'build', 'ddjp_images.zip')
+        pack(todo)
+
+# zip は本編用（ddjp_images.zip）と拡張ごと（ddjp_images_expansion*.zip）に分ける。
+# ゲームは expansion*/ があるかどうかで拡張の有無を決めるので、拡張の画像は
+# その拡張のフォルダがあるときだけ DLL が mount する（DLC がない環境で拡張ありと思わせない）
+def pack(todo):
+    groups = {}
+    names = set()
+    for rel, _ in todo:
+        m = re.match(r'(expansion\d?)/', rel)
+        groups.setdefault(m.group(1) if m else '', []).append((rel, rel)); names.add(rel)
+    # expansion*/ui はゲームの中で ui/ にも重ねて読まれる（例: ui/dialog_crust.png）。
+    # 元の ui/ に同じ名前のものがなければ、ui/ の名前でも同じ拡張の zip に入れる
+    for rel, _ in todo:
+        m = re.match(r'(expansion\d?)/(ui/.*)', rel)
+        if m and m.group(2) not in names and not os.path.exists(os.path.join(GAME, m.group(2))):
+            groups[m.group(1)].append((rel, m.group(2))); names.add(m.group(2))
+    for g in ('', 'expansion', 'expansion2', 'expansion3'):
+        z = os.path.join(ROOT, 'build', 'ddjp_images%s.zip' % ('_' + g if g else ''))
         with zipfile.ZipFile(z, 'w', zipfile.ZIP_STORED) as zf:   # PNG は圧縮済み
-            names = set()
-            for rel, _ in todo:
-                zf.write(os.path.join(OUT, rel), rel); names.add(rel)
-            # expansion*/ui はゲームの中で ui/ にも重ねて読まれる（例: ui/dialog_crust.png）。
-            # 元の ui/ に同じ名前のものがなければ、ui/ の名前でも入れる
-            for rel, _ in todo:
-                m = re.match(r'expansion\d?/(ui/.*)', rel)
-                if m and m.group(1) not in names and not os.path.exists(os.path.join(GAME, m.group(1))):
-                    zf.write(os.path.join(OUT, rel), m.group(1)); names.add(m.group(1))
-        print(z, os.path.getsize(z))
+            for src, arc in groups.get(g, []):
+                zf.write(os.path.join(OUT, src), arc)
+        print(z, len(groups.get(g, [])), os.path.getsize(z))
 
 def preview(rels, name='img_preview.png'):
     tiles = []
